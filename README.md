@@ -13,7 +13,7 @@ Minecraft → local TCP bridge → WSS → Worker → MinecraftWorld → Pumpkin
 
 ## Play on the public server
 
-Ask the server operator for the bridge token and for the archive of your platform.
+Ask the server operator for the bridge archive for your platform and a token if the server requires one.
 
 | Platform | Start |
 | --- | --- |
@@ -21,11 +21,11 @@ Ask the server operator for the bridge token and for the archive of your platfor
 | Windows x86-64 | `.\mc-wss-bridge.exe` |
 | macOS, Apple silicon | `./mc-wss-bridge` |
 
-Extract the archive, then start the executable in a terminal. It asks for each
-value it was not given, and Enter keeps the URL and port the prompt shows; paste
-the token when it asks. The program needs nothing else installed. The binaries
-are unsigned, so macOS Gatekeeper or Windows SmartScreen may ask you to allow
-the first run.
+Extract the archive, then start the executable in a terminal. Press Enter to keep
+the suggested URL and port. At the token prompt, paste your token or press Enter
+if the server does not require one. The program needs nothing else installed.
+The binaries are unsigned, so macOS Gatekeeper or Windows SmartScreen may ask
+you to allow the first run.
 
 On the same PC, connect **Minecraft Java 26.2** to the address the bridge prints,
 **`127.0.0.1:25565`** by default.
@@ -74,8 +74,8 @@ cd bridge
 cargo run -- ws://127.0.0.1:8787/minecraft 25566
 ```
 
-When the bridge asks for the token, paste the same value the Worker reads from
-`.dev.vars`. Connect **Minecraft Java 26.2** to `127.0.0.1:25566`. Port `25565`
+When the bridge asks for the token, paste the value from `.dev.vars` or press
+Enter if you did not set one. Connect **Minecraft Java 26.2** to `127.0.0.1:25566`. Port `25565`
 is already in use by the local raw TCP listener. The bridge requires `wss://`
 outside loopback.
 
@@ -105,10 +105,11 @@ The deployment targets `wss://minecraft.yadokani389.net/minecraft`, with no
 Spectrum configuration. Deploying attaches only that custom hostname, not the
 apex or `www`. The `workers.dev` and preview URLs are disabled.
 
-Store `MC_BRIDGE_TOKEN` as a Worker secret before allowing players to connect.
-The deployed HTTP status route (`/`) requires the same token; `/health` does
-not query the Durable Object. The token controls access to the server; it does
-not authenticate Minecraft names. Use a trusted group only. The monthly cost of
+Anyone can join `/minecraft` when `MC_BRIDGE_TOKEN` is unset or empty. To restrict
+access, set a nonempty Worker secret and share it only with trusted players. The
+token controls access but does not authenticate Minecraft names. The deployed HTTP
+status route (`/`) requires a valid token and returns 401 when no token is set.
+`/health` stays public and does not query the Durable Object. The monthly cost of
 the deployment has not been measured. See [memory usage](docs/memory-reduction.md)
 before increasing player limits.
 

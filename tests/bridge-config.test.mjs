@@ -119,7 +119,8 @@ test(".env in a parent directory is not read", { timeout: 10_000 }, async (t) =>
   mkdirSync(child);
   const run = await runBridge([], { cwd: child });
   assert.equal(run.code, 2);
-  assert.match(run.stderr, /MC_BRIDGE_TOKEN/);
+  assert.match(run.stderr, /MC_BRIDGE_URL/);
+  assert.match(run.stderr, /MC_BRIDGE_PORT/);
 });
 
 test(
@@ -130,16 +131,22 @@ test(
     const nothing = await runBridge([], { cwd });
     assert.equal(nothing.code, 2);
     assert.match(nothing.stderr, /no terminal to ask on/);
-    for (const name of ["MC_BRIDGE_URL", "MC_BRIDGE_PORT", "MC_BRIDGE_TOKEN"])
+    for (const name of ["MC_BRIDGE_URL", "MC_BRIDGE_PORT"])
       assert.ok(nothing.stderr.includes(name), `${name} must be named`);
+    assert.doesNotMatch(nothing.stderr, /MC_BRIDGE_TOKEN/);
+  },
+);
 
-    const withoutToken = await runBridge([unreachable, "0"], { cwd });
-    assert.equal(withoutToken.code, 2);
-    assert.match(withoutToken.stderr, /supply MC_BRIDGE_TOKEN/);
-    assert.ok(!withoutToken.stderr.includes("MC_BRIDGE_URL"), "only the gap is named");
-
-    const complete = await spawnBridge({ url: unreachable, port: "0", token, cwd });
-    await complete.stop();
+test(
+  "a script without a token opens a tunnel without an Authorization header",
+  { timeout: 10_000 },
+  async (t) => {
+    const remote = await remoteServer(t);
+    const bridge = await spawnBridge({ url: remote.url, cwd: scratch(t) });
+    t.after(() => bridge.stop());
+    dial(t, bridge);
+    await waitFor(() => remote.seen.length > 0, "the tunnel to connect without a token", 5000);
+    assert.deepEqual(remote.seen, [undefined]);
   },
 );
 

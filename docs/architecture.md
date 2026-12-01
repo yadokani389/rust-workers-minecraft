@@ -11,9 +11,11 @@ the object's metadata (`serverList`) without starting a server, and gameplay
 connections are forwarded to the named `MinecraftWorld` object (declared under
 `exports` in `worker.config.json` and reached through `cloudflare:workers`'
 `exports`) with its `connect`, writing the consumed bytes ahead and copying both directions
-with Tokio. For `/minecraft`, the Worker checks the bearer token and forwards
-the upgrade request to the world Durable Object. The object accepts the
-WebSocket so incoming messages refresh its CPU allowance. It passes the ordered
+with Tokio. For `/minecraft`, the Worker requires a matching Bearer token if
+`MC_BRIDGE_TOKEN` is nonempty. An unset or empty token allows upgrades without
+authentication. The deployed status route (`/`) still requires a valid token.
+The Worker forwards the upgrade request to the world Durable Object. The object
+accepts the WebSocket so incoming messages refresh its CPU allowance. It passes the ordered
 bytes to the same Pumpkin listener through a virtual socket with a BYOB-readable
 stream instead of opening a separate Durable Object TCP event.
 

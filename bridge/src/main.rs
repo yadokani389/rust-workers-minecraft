@@ -17,9 +17,7 @@ use tokio::net::TcpListener;
 use tokio::signal;
 use tokio::task::JoinSet;
 
-use config::{
-    DEFAULT_ENDPOINT, DEFAULT_PORT, Endpoint, Settings, TOKEN_VAR, Target, Token, parse_port,
-};
+use config::{DEFAULT_ENDPOINT, DEFAULT_PORT, Endpoint, Settings, Target, Token, parse_port};
 
 /// Built here so the defaults it names are the constants the prompts offer.
 fn after_help() -> String {
@@ -29,9 +27,10 @@ The URL and PORT arguments win over MC_BRIDGE_URL and MC_BRIDGE_PORT, which win 
 the current directory. A missing value is asked for on a terminal, where Enter keeps the URL
 {DEFAULT_ENDPOINT} and port {DEFAULT_PORT}.
 
-Without a terminal every value must already be set, or the bridge exits 2. The token has no
-argument, because arguments show up in the process list: it comes from MC_BRIDGE_TOKEN, .env,
-or the hidden prompt. Nothing is stored and no file is written.
+Without a terminal, supply the URL and port or the bridge exits 2. The token comes from
+MC_BRIDGE_TOKEN, .env, or the hidden prompt. Press Enter at that prompt to connect without
+a token. Without a terminal, an omitted token is skipped. There is no token argument because
+arguments show up in the process list. Nothing is stored and no file is written.
 
 Start Minecraft Java, then join the address printed after \"Listening on\"."
     )
@@ -154,8 +153,9 @@ async fn wait_for_shutdown() -> Result<()> {
 /// Everything the player can supply, asked for on a terminal when it is still missing.
 fn resolve(args: Args) -> Result<(Target, u16)> {
     let settings = Settings::load(args.endpoint, args.port)?;
-    if !std::io::stdin().is_terminal() {
-        require_all(&settings)?;
+    let interactive = std::io::stdin().is_terminal();
+    if !interactive {
+        require_endpoint_and_port(&settings)?;
     }
     let endpoint = match settings.endpoint {
         Some(endpoint) => endpoint,
@@ -172,18 +172,20 @@ fn resolve(args: Args) -> Result<(Target, u16)> {
         }
     };
     let token = match settings.token {
-        Some(token) => token,
-        None => {
-            let value = ask_hidden("Paste the bridge token")?;
-            Token::parse(&value).context("that token is not usable")?
+        None if interactive => {
+            let value = ask_hidden("Bridge token (Enter to skip)")?;
+            if value.is_empty() {
+                None
+            } else {
+                Some(Token::parse(&value).context("that token is not usable")?)
+            }
         }
+        token => token,
     };
     Ok((Target { endpoint, token }, port))
 }
 
-/// With no terminal to answer a prompt, every value has to arrive from an argument, the
-/// environment or `.env`; naming all the gaps at once saves a second run.
-fn require_all(settings: &Settings) -> Result<()> {
+fn require_endpoint_and_port(settings: &Settings) -> Result<()> {
     let missing: Vec<&str> = [
         settings
             .endpoint
@@ -193,7 +195,6 @@ fn require_all(settings: &Settings) -> Result<()> {
             .port
             .is_none()
             .then_some("the PORT argument or MC_BRIDGE_PORT"),
-        settings.token.is_none().then_some(TOKEN_VAR),
     ]
     .into_iter()
     .flatten()

@@ -30,7 +30,7 @@ pub struct Token(String);
 #[derive(Clone)]
 pub struct Target {
     pub endpoint: Endpoint,
-    pub token: Token,
+    pub token: Option<Token>,
 }
 
 #[derive(Default)]
@@ -67,6 +67,9 @@ fn setting<T>(
 ) -> Result<Option<T>> {
     let (origin, value) = match std::env::var(key) {
         Ok(value) if !value.is_empty() => ("the environment", value),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            bail!("{key} in the environment is not usable: expected Unicode text");
+        }
         _ => match file.get(key).filter(|value| !value.is_empty()) {
             Some(value) => (".env", value.clone()),
             None => return Ok(None),

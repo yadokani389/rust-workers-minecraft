@@ -117,10 +117,12 @@ async fn connect(target: &Target) -> Result<Socket> {
         .as_str()
         .into_client_request()
         .context("the server URL cannot carry a WebSocket handshake")?;
-    let mut bearer = HeaderValue::from_str(&format!("Bearer {}", target.token.expose()))
-        .context("the token contains characters an HTTP header cannot carry")?;
-    bearer.set_sensitive(true);
-    request.headers_mut().insert(AUTHORIZATION, bearer);
+    if let Some(token) = &target.token {
+        let mut bearer = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
+            .context("the token contains characters an HTTP header cannot carry")?;
+        bearer.set_sensitive(true);
+        request.headers_mut().insert(AUTHORIZATION, bearer);
+    }
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_CHUNK))
         .max_frame_size(Some(MAX_CHUNK));

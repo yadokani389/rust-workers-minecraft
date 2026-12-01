@@ -50,9 +50,9 @@ seed as before.
 ## The player bridge
 
 `bridge/` is the native program a player runs instead of connecting to the Worker
-directly. It opens a loopback TCP port, tunnels each connection over WebSocket with
-the bearer token, and writes nothing to disk. It is its own Cargo workspace, so
-build it from `bridge/` inside `nix develop`.
+directly. It opens a loopback TCP port, tunnels each connection over WebSocket,
+and sends a Bearer token if one is supplied. It writes nothing to disk. The
+bridge has its own Cargo workspace. Build it from `bridge/` inside `nix develop`.
 
 ```sh
 cd bridge
@@ -64,12 +64,11 @@ cargo fmt --check
 
 The bridge takes the URL and port from the `URL` and `PORT` arguments first, then
 from `MC_BRIDGE_URL` and `MC_BRIDGE_PORT`, then from `.env` in the working
-directory. The token comes from `MC_BRIDGE_TOKEN` or `.env`, or from a prompt. A
-value that is still missing is asked for on a terminal, where Enter keeps the URL
-and port the prompt shows. The process environment is never written. The token has
-no argument, because arguments are visible in the process list. Without a terminal
-the bridge names each missing value and exits 2, so a script must supply every
-value up front.
+directory. The token comes from `MC_BRIDGE_TOKEN` or `.env`, or from a hidden
+prompt. Press Enter to keep the suggested URL and port or to skip the token.
+The token has no argument because arguments are visible in the process list.
+Without a terminal, the bridge exits 2 if the URL or port is missing. An omitted
+token does not add an `Authorization` header.
 
 An optional `.env` in the working directory (`bridge/` from a checkout) can hold
 these values. Keep it private; it is separate from the Worker's `.dev.vars`.
@@ -80,8 +79,8 @@ MC_BRIDGE_PORT=25565
 MC_BRIDGE_TOKEN=replace-with-the-bridge-token
 ```
 
-Omit a line to be prompted for that value. Leaving the token out keeps it off
-disk, so you paste it at the prompt.
+Omit a line to be prompted for that value in a terminal. Leave out the token to
+keep it off disk or to connect to a server that does not require one.
 
 `pnpm run test:bridge` builds the binary and runs the black-box suites in
 `tests/wss-bridge.test.mjs` and `tests/bridge-config.test.mjs` against it. `pnpm

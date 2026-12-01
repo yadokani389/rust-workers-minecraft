@@ -86,21 +86,31 @@ fn js_message(error: JsValue) -> String {
     js_sys::Error::from(error).message().into()
 }
 
-fn authorized(request: &Request, env: &Env) -> worker::Result<bool> {
+fn bridge_token(env: &Env) -> worker::Result<Option<String>> {
+    let value = host::property(env, "MC_BRIDGE_TOKEN")?;
+    if value.is_undefined() {
+        return Ok(None);
+    }
+    let token = value
+        .as_string()
+        .ok_or("MC_BRIDGE_TOKEN must be a string")?;
+    Ok(Some(token).filter(|token| !token.is_empty()))
+}
+
+fn authorized(request: &Request, token: &str) -> worker::Result<bool> {
     Ok(request
         .headers()
         .get("authorization")?
-        .is_some_and(|header| {
-            env.secret("MC_BRIDGE_TOKEN")
-                .is_ok_and(|token| matches_bearer(&header, &token.to_string()))
-        }))
+        .is_some_and(|header| matches_bearer(&header, token)))
 }
 
 async fn websocket(request: Request, env: Env) -> worker::Result<Response> {
     if request.method() != worker::Method::Get {
         return Response::error("Method not allowed", 405);
     }
-    if !authorized(&request, &env)? {
+    if let Some(token) = bridge_token(&env)?
+        && !authorized(&request, &token)?
+    {
         return Response::error("Unauthorized", 401);
     }
     if !request
@@ -125,9 +135,11 @@ async fn fetch(request: Request, env: Env, _ctx: Context) -> worker::Result<Resp
             if env
                 .var("REQUIRE_STATUS_TOKEN")
                 .is_ok_and(|value| value.to_string() == "true")
-                && !authorized(&request, &env)?
             {
-                return Response::error("Unauthorized", 401);
+                match bridge_token(&env)? {
+                    Some(token) if authorized(&request, &token)? => {}
+                    _ => return Response::error("Unauthorized", 401),
+                }
             }
             let rpc: JsValue = world(env.var("WORLD_NAME")?.to_string())?.into();
             let status = method(&rpc, "status", &[])?;
