@@ -1,192 +1,26 @@
-Subject: [PATCH] Reduce Pumpkin template, chunk, and idle pathfinder memory
+Subject: [PATCH] Reduce Pumpkin template, palette, and generation memory
 
 Loaded structure templates previously retained a block-state description for
-every block and a second placement list. Store palette indices, share the first
-palette's block array with the placement accessors, and borrow descriptions for
-queries. Share immutable block-entity NBT until a placement needs an owned copy.
-Update template consumers and cover ordering, multiple palettes, round trips,
-entity data, and copy-on-placement behavior.
+every block. Store palette indices, share the palette arrays with placement
+accessors, and borrow descriptions for queries instead of cloning them.
 
 Retain generation chunks as uniform or indexed sections instead of full-height
 dense arrays. Use a dense scratch buffer only during the active noise pass to
 avoid per-voxel palette bookkeeping, then compact it before retaining the chunk.
-Generation dependencies, dimensions, and block values remain unchanged.
 
-Use packed in-memory palette indices, share light arrays with copy-on-write,
-allocate carving-mask words on demand, and grow pathfinding heaps only when
-needed. Preserve block values, lighting initialization, and search behavior.
-
-Limit pooled density buffers by bytes and prune structure-start entries that
-no active generation task references. Concurrent cache misses share a canonical
+Use packed in-memory palette indices and allocate carving-mask words on demand.
+Limit pooled density buffers by bytes and prune structure-start entries that no
+active generation task references. Concurrent cache misses share a canonical
 collector so pointer-based structure deduplication remains valid.
 
-Base-commit: b5b9b9d7010e793806a83c495af223c67e1d35ee
+Base-commit: eda69440e6369c5f8a05c3f69fc809c40dab93a6
 
 ---
-diff --git a/crates/pumpkin-world/src/chunk/format/mod.rs b/crates/pumpkin-world/src/chunk/format/mod.rs
-index 68432e19..cd52b03b 100644
---- a/crates/pumpkin-world/src/chunk/format/mod.rs
-+++ b/crates/pumpkin-world/src/chunk/format/mod.rs
-@@ -2,7 +2,7 @@ use std::{
-     path::PathBuf,
-     str::FromStr,
-     sync::{
--        RwLock,
-+        Arc, LazyLock, RwLock,
-         atomic::{AtomicBool, AtomicU64, Ordering},
-     },
- };
-@@ -256,9 +256,9 @@ impl ChunkData {
-                         });
- 
-                     block_lights[index] =
--                        block_light.map_or(LightContainer::Empty(0), LightContainer::Full);
-+                        block_light.map_or(LightContainer::Empty(0), LightContainer::new);
-                     sky_lights[index] =
--                        sky_light.map_or(LightContainer::Empty(0), LightContainer::Full);
-+                        sky_light.map_or(LightContainer::Empty(0), LightContainer::new);
- 
-                     if let Some(bs_compound) = section_compound.get_compound("block_states") {
-                         let data = bs_compound
-@@ -810,7 +810,8 @@ pub struct ChunkSectionBlockStates {
- #[derive(Debug, Clone)]
- pub enum LightContainer {
-     Empty(u8),
--    Full(Box<[u8]>),
-+    // Clones share immutable data; writes detach through Arc::make_mut.
-+    Full(Arc<[u8]>),
- }
- 
- impl LightContainer {
-@@ -830,14 +831,38 @@ impl LightContainer {
-             "Data length must be {}",
-             Self::ARRAY_SIZE
-         );
--        Self::Full(data)
-+        let value = data[0];
-+        if value >> 4 == value & 15 && data.iter().all(|&byte| byte == value) {
-+            Self::new_filled(value & 15)
-+        } else {
-+            Self::Full(data.into())
-+        }
-     }
- 
-     #[must_use]
-     pub fn new_filled(default: u8) -> Self {
-         assert!(default <= 15, "Default value must be between 0 and 15");
--        let value = default << 4 | default;
--        Self::Full([value; Self::ARRAY_SIZE].into())
-+        // Keep initialized uniform light distinct from Empty: packet masks and
-+        // saved light data must retain the same semantics as a full array.
-+        static UNIFORM: LazyLock<[Arc<[u8]>; 16]> = LazyLock::new(|| {
-+            std::array::from_fn(|value| vec![(value as u8) * 17; LightContainer::ARRAY_SIZE].into())
-+        });
-+        Self::Full(Arc::clone(&UNIFORM[default as usize]))
-+    }
-+
-+    /// Intern arrays that became uniform while lighting was propagated.
-+    pub fn compact(&mut self) {
-+        if let Self::Full(data) = self {
-+            // Shared uniform arrays are already interned. Other shared arrays
-+            // remain unchanged until a writer detaches them.
-+            if Arc::strong_count(data) != 1 || data.len() != Self::ARRAY_SIZE {
-+                return;
-+            }
-+            let value = data[0];
-+            if value >> 4 == value & 15 && data.iter().all(|&byte| byte == value) {
-+                *self = Self::new_filled(value & 15);
-+            }
-+        }
-     }
- 
-     #[must_use]
-@@ -869,7 +894,10 @@ impl LightContainer {
-                 let index = Self::index(x, y, z);
-                 let shift = 4 * (index & 1);
-                 let mask = 0x0F << shift;
--                data[index >> 1] = (data[index >> 1] & !mask) | (value << shift);
-+                let updated = (data[index >> 1] & !mask) | (value << shift);
-+                if data[index >> 1] != updated {
-+                    Arc::make_mut(data)[index >> 1] = updated;
-+                }
-             }
-             Self::Empty(default) => {
-                 if value != *default {
-@@ -898,6 +926,10 @@ impl LightContainer {
-                 let mask = 0x0F << shift;
-                 let val = (value & 0x0F) << shift;
-                 let mut byte_idx = (y_start * 256 + z * 16 + x) >> 1;
-+                if (0..y_end - y_start).all(|dy| data[byte_idx + dy * 128] & mask == val) {
-+                    return;
-+                }
-+                let data = Arc::make_mut(data);
-                 for _ in y_start..y_end {
-                     data[byte_idx] = (data[byte_idx] & !mask) | val;
-                     byte_idx += 128;
-@@ -931,6 +963,58 @@ mod tests {
-     use pumpkin_nbt::compound::NbtCompound;
-     use pumpkin_nbt::tag::NbtTag;
- 
-+    #[test]
-+    fn propagated_uniform_light_is_compacted_without_becoming_empty() {
-+        let mut light = LightContainer::new_empty(0);
-+        for x in 0..16 {
-+            for z in 0..16 {
-+                light.set_column_y_range(x, z, 0, 16, 15);
-+            }
-+        }
-+        light.compact();
-+        let shared = LightContainer::new_filled(15);
-+        let (LightContainer::Full(a), LightContainer::Full(b)) = (&light, &shared) else {
-+            panic!("compaction must preserve initialized light");
-+        };
-+        assert!(Arc::ptr_eq(a, b));
-+        assert!(a.iter().all(|&value| value == 255));
-+        light.set(0, 0, 0, 0);
-+        assert_eq!(shared.get(0, 0, 0), 15);
-+    }
-+
-+    #[test]
-+    fn uniform_light_is_shared_without_changing_initialized_state() {
-+        let mut a = LightContainer::new_filled(15);
-+        let b = LightContainer::new(vec![255; LightContainer::ARRAY_SIZE].into_boxed_slice());
-+        assert!(!a.is_empty());
-+        let (LightContainer::Full(a_data), LightContainer::Full(b_data)) = (&a, &b) else {
-+            panic!("initialized light must remain Full");
-+        };
-+        assert!(Arc::ptr_eq(a_data, b_data));
-+        a.set(1, 2, 3, 15);
-+        let LightContainer::Full(a_data) = &a else {
-+            unreachable!()
-+        };
-+        assert!(Arc::ptr_eq(a_data, b_data));
-+        a.set(1, 2, 3, 7);
-+        assert_eq!(a.get(1, 2, 3), 7);
-+        assert_eq!(a.get(0, 2, 3), 15);
-+        assert_eq!(b.get(1, 2, 3), 15);
-+    }
-+
-+    #[test]
-+    fn cloned_light_columns_do_not_mutate_the_source() {
-+        let mut source = LightContainer::new_filled(0);
-+        source.set(4, 3, 2, 6);
-+        let mut copy = source.clone();
-+        copy.set_column_y_range(4, 2, 0, 16, 12);
-+        for y in 0..16 {
-+            assert_eq!(copy.get(4, y, 2), 12);
-+            assert_eq!(copy.get(5, y, 2), 0);
-+            assert_eq!(source.get(4, y, 2), if y == 3 { 6 } else { 0 });
-+        }
-+    }
-+
-     #[test]
-     fn extract_u16_array_from_vanilla_compound_palette() {
-         let mut entry1 = NbtCompound::new();
 diff --git a/crates/pumpkin-world/src/chunk/palette.rs b/crates/pumpkin-world/src/chunk/palette.rs
-index 39ed39a7..911e320d 100644
+index 5a381907..6516645b 100644
 --- a/crates/pumpkin-world/src/chunk/palette.rs
 +++ b/crates/pumpkin-world/src/chunk/palette.rs
-@@ -51,7 +51,66 @@ pub struct HeterogeneousPaletteData<V: Hash + Eq + Copy, const DIM: usize> {
+@@ -51,7 +51,70 @@ pub struct HeterogeneousPaletteData<V: Hash + Eq + Copy, const DIM: usize> {
  #[derive(Clone)]
  enum PaletteStorage<V, const DIM: usize> {
      Dense(Box<AbstractCube<V, DIM>>),
@@ -230,6 +64,10 @@ index 39ed39a7..911e320d 100644
 +        packed
 +    }
 +
++    fn decoded(&self) -> Vec<u8> {
++        (0..self.len).map(|i| self.get(i)).collect()
++    }
++
 +    #[inline]
 +    fn get(&self, index: usize) -> u8 {
 +        let bit = index * self.bits as usize;
@@ -254,7 +92,7 @@ index 39ed39a7..911e320d 100644
  }
  
  impl<V: Hash + Eq + Copy + Default, const DIM: usize> HeterogeneousPaletteData<V, DIM> {
-@@ -62,7 +121,9 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> HeterogeneousPaletteData<V
+@@ -62,7 +125,9 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> HeterogeneousPaletteData<V
  
          match &self.storage {
              PaletteStorage::Dense(cube) => cube[y][z][x],
@@ -265,7 +103,7 @@ index 39ed39a7..911e320d 100644
          }
      }
  
-@@ -101,7 +162,7 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> HeterogeneousPaletteData<V
+@@ -101,7 +166,7 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> HeterogeneousPaletteData<V
              }
              PaletteStorage::Indexed(indices) => {
                  if new_index <= 255 {
@@ -274,7 +112,7 @@ index 39ed39a7..911e320d 100644
                  } else {
                      // Upgrade to Dense
                      let mut cube = Box::new([[[V::default(); DIM]; DIM]; DIM]);
-@@ -111,10 +172,7 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> HeterogeneousPaletteData<V
+@@ -111,10 +176,7 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> HeterogeneousPaletteData<V
                          .iter_mut()
                          .enumerate()
                      {
@@ -286,7 +124,7 @@ index 39ed39a7..911e320d 100644
                      }
                      cube[y][z][x] = value;
                      self.storage = PaletteStorage::Dense(cube);
-@@ -138,13 +196,9 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> HeterogeneousPaletteData<V
+@@ -138,13 +200,9 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> HeterogeneousPaletteData<V
  
              // If we are indexed, we need to update all indices because swap_remove changed indices
              if !upgraded && let PaletteStorage::Indexed(indices) = &mut self.storage {
@@ -303,7 +141,7 @@ index 39ed39a7..911e320d 100644
                      }
                  }
              }
-@@ -194,7 +248,10 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> PalettedContainer<V, DIM>
+@@ -194,7 +252,10 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> PalettedContainer<V, DIM>
                      indices.as_flattened_mut().as_flattened_mut()[i] = idx as u8;
                  }
                  Self::Heterogeneous(Box::new(HeterogeneousPaletteData {
@@ -315,19 +153,22 @@ index 39ed39a7..911e320d 100644
                      palette,
                      counts,
                  }))
-@@ -241,7 +298,10 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> PalettedContainer<V, DIM>
+@@ -343,7 +404,13 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> PalettedContainer<V, DIM>
+             }
          }
  
-         let storage = if palette.len() <= 256 && std::mem::size_of::<V>() > 1 {
--            PaletteStorage::Indexed(indices)
+-        let storage = dense_cube.map_or(PaletteStorage::Indexed(indices), PaletteStorage::Dense);
++        let storage = dense_cube.map_or(
 +            PaletteStorage::Indexed(PackedIndices::from_slice(
 +                indices.as_flattened().as_flattened(),
 +                palette.len(),
-+            ))
-         } else {
-             PaletteStorage::Dense(cube)
-         };
-@@ -286,19 +346,16 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> PalettedContainer<V, DIM>
++            )),
++            PaletteStorage::Dense,
++        );
+         Self::Heterogeneous(Box::new(HeterogeneousPaletteData {
+             storage,
+             palette,
+@@ -385,19 +452,16 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> PalettedContainer<V, DIM>
                              })
                          })
                          .collect(),
@@ -357,16 +198,8 @@ index 39ed39a7..911e320d 100644
                          })
                          .collect(),
                  };
-@@ -352,14 +409,15 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> PalettedContainer<V, DIM>
-                     counts[idx] += 1;
-                 } else {
-                     warn!("Lookup index out of bounds! Defaulting...");
--                    // value is already 0, and counts[0] will be updated correctly if we track it
-+                    counts[0] += 1;
-                 }
+@@ -456,7 +520,10 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> PalettedContainer<V, DIM>
              }
--            // fix counts[0] if it was skipped in out-of-bounds cases (rare)
--            // But actually we should just ensure it's correct.
  
              return Self::Heterogeneous(Box::new(HeterogeneousPaletteData {
 -                storage: PaletteStorage::Indexed(indices),
@@ -377,7 +210,7 @@ index 39ed39a7..911e320d 100644
                  palette: palette.to_vec(),
                  counts,
              }));
-@@ -459,13 +517,9 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> PalettedContainer<V, DIM>
+@@ -569,13 +636,9 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> PalettedContainer<V, DIM>
                  PaletteStorage::Dense(cube) => {
                      Box::new(cube.as_flattened().as_flattened().iter().copied())
                  }
@@ -394,7 +227,7 @@ index 39ed39a7..911e320d 100644
              },
          }
      }
-@@ -494,13 +548,9 @@ impl<'a, V: Hash + Eq + Copy + Default, const DIM: usize> IntoIterator
+@@ -604,13 +667,9 @@ impl<'a, V: Hash + Eq + Copy + Default, const DIM: usize> IntoIterator
                  PaletteStorage::Dense(cube) => {
                      Box::new(cube.as_flattened().as_flattened().iter().copied())
                  }
@@ -411,16 +244,53 @@ index 39ed39a7..911e320d 100644
              },
          }
      }
-@@ -1004,7 +1054,7 @@ pub(crate) const BIOME_NETWORK_MAX_BITS: u8 = 7;
+@@ -1075,7 +1134,7 @@ impl BlockPalette {
+                         out.put_u16(id.as_u16());
+                         out.put_u16(count);
+                     }
+-                    out.extend_from_slice(indices.as_flattened().as_flattened());
++                    out.extend_from_slice(&indices.decoded());
+                 }
+                 PaletteStorage::Dense(cube) => {
+                     out.put_u8(2);
+@@ -1127,8 +1186,7 @@ impl BlockPalette {
+                     buf.advance(Self::VOLUME);
+                     return Ok(Self::Homogeneous(palette[0]));
+                 }
+-                let mut indices = Box::new([[[0u8; Self::SIZE]; Self::SIZE]; Self::SIZE]);
+-                let flat = indices.as_flattened_mut().as_flattened_mut();
++                let mut flat = vec![0u8; Self::VOLUME];
+                 flat.copy_from_slice(&buf[..Self::VOLUME]);
+                 buf.advance(Self::VOLUME);
+ 
+@@ -1140,7 +1198,7 @@ impl BlockPalette {
+                     counts[*idx as usize] += 1;
+                 }
+                 Ok(Self::Heterogeneous(Box::new(HeterogeneousPaletteData {
+-                    storage: PaletteStorage::Indexed(indices),
++                    storage: PaletteStorage::Indexed(PackedIndices::from_slice(&flat, palette_len)),
+                     palette,
+                     counts,
+                 })))
+@@ -1186,7 +1244,7 @@ impl BiomePalette {
+                         out.extend_from_slice(cube.as_flattened().as_flattened());
+                     }
+                     PaletteStorage::Indexed(indices) => {
+-                        for &idx in indices.as_flattened().as_flattened() {
++                        for idx in indices.decoded() {
+                             out.put_u8(data.palette.get(idx as usize).copied().unwrap_or(0));
+                         }
+                     }
+@@ -1313,7 +1371,7 @@ pub(crate) const BIOME_NETWORK_MAX_BITS: u8 = 7;
  
  #[cfg(test)]
  mod tests {
--    use super::{BlockPalette, NetworkPalette};
+-    use super::{BlockPalette, NetworkPalette, PalettedContainer};
 +    use super::{BlockPalette, NetworkPalette, PackedIndices, PaletteStorage, PalettedContainer};
      use pumpkin_data::{Block, BlockStateId};
  
-     fn network_palette_values(palette: NetworkPalette<u16>) -> Option<Box<[u16]>> {
-@@ -1047,6 +1097,65 @@ mod tests {
+     #[test]
+@@ -1417,6 +1475,65 @@ mod tests {
          );
      }
  
@@ -487,82 +357,75 @@ index 39ed39a7..911e320d 100644
      fn bulk_palette_matches_individual_mutations() {
          let states = [
 diff --git a/crates/pumpkin-world/src/generation/carver/mask.rs b/crates/pumpkin-world/src/generation/carver/mask.rs
-index f9ccd277..8e47504f 100644
+index 1c3db783..81b68c9f 100644
 --- a/crates/pumpkin-world/src/generation/carver/mask.rs
 +++ b/crates/pumpkin-world/src/generation/carver/mask.rs
-@@ -1,6 +1,7 @@
- pub struct CarvingMask {
-     min_y: i32,
-     mask: Vec<u64>,
-+    words: usize,
- }
- 
- impl CarvingMask {
-@@ -11,7 +12,8 @@ impl CarvingMask {
-         let num_u64s = (total_bits as usize).div_ceil(64);
+@@ -11,13 +11,11 @@ impl CarvingMask {
+     #[must_use]
+     pub fn new(min_y: i32, max_y: i32) -> Self {
+         let height = ((max_y - min_y) + 1).max(0) as usize;
+-        let total_bits = 256 * height;
+-        let num_u64s = total_bits.div_ceil(64);
          Self {
              min_y,
+             max_y,
+             height,
 -            mask: vec![0; num_u64s],
 +            mask: Vec::new(),
-+            words: num_u64s,
          }
      }
  
-@@ -27,6 +29,14 @@ impl CarvingMask {
-         let bit_index = self.get_bit_index(x, y, z);
-         let u64_idx = bit_index / 64;
-         let bit_in_u64 = bit_index % 64;
-+        assert!(
-+            u64_idx < self.words,
-+            "Carving mask position is outside the chunk"
-+        );
+@@ -31,11 +29,6 @@ impl CarvingMask {
+         self.max_y
+     }
+ 
+-    #[must_use]
+-    pub const fn height(&self) -> usize {
+-        self.height
+-    }
+-
+     pub fn set(&mut self, x: usize, y: i32, z: usize) {
+         if y < self.min_y || y > self.max_y || x >= 16 || z >= 16 {
+             return;
+@@ -43,6 +36,9 @@ impl CarvingMask {
+         let index = (y - self.min_y) as usize + ((z + (x << 4)) * self.height);
+         let u64_idx = index / 64;
+         let bit_in_u64 = index % 64;
 +        if u64_idx >= self.mask.len() {
-+            self.mask.reserve_exact(u64_idx + 1 - self.mask.len());
 +            self.mask.resize(u64_idx + 1, 0);
 +        }
          self.mask[u64_idx] |= 1 << bit_in_u64;
      }
  
-@@ -35,6 +45,38 @@ impl CarvingMask {
-         let bit_index = self.get_bit_index(x, y, z);
-         let u64_idx = bit_index / 64;
-         let bit_in_u64 = bit_index % 64;
+@@ -54,7 +50,9 @@ impl CarvingMask {
+         let index = (y - self.min_y) as usize + ((z + (x << 4)) * self.height);
+         let u64_idx = index / 64;
+         let bit_in_u64 = index % 64;
 -        (self.mask[u64_idx] >> bit_in_u64) & 1 != 0
-+        assert!(
-+            u64_idx < self.words,
-+            "Carving mask position is outside the chunk"
-+        );
 +        self.mask
 +            .get(u64_idx)
 +            .is_some_and(|word| (word >> bit_in_u64) & 1 != 0)
-+    }
-+}
-+
-+#[cfg(test)]
-+mod tests {
-+    use super::CarvingMask;
-+
-+    #[test]
-+    fn uncarved_space_needs_no_backing_array() {
-+        let mut mask = CarvingMask::new(384, -64);
-+        assert!(!mask.get(0, 319, 0));
-+        assert!(mask.mask.is_empty());
-+        mask.set(-1, -64, 17);
-+        assert!(mask.get(15, -64, 1));
-+        assert!(!mask.get(14, -64, 1));
-+        assert!(!mask.get(15, 319, 1));
-+        assert!(mask.mask.capacity() < mask.words);
-+        mask.set(15, 319, 15);
-+        assert!(mask.get(15, 319, 15));
-+        assert!(mask.get(15, -64, 1));
-+    }
-+
-+    #[test]
-+    #[should_panic(expected = "outside the chunk")]
-+    fn reads_outside_the_dimension_still_fail() {
-+        let _ = CarvingMask::new(384, -64).get(0, -65, 0);
      }
- }
+ 
+     #[must_use]
+@@ -70,7 +68,7 @@ impl CarvingMask {
+         }
+         let mut word_idx = from / 64;
+         let bit_idx = from % 64;
+-        let mut word = self.mask[word_idx] & (!0u64 << bit_idx);
++        let mut word = self.mask.get(word_idx).copied().unwrap_or(0) & (!0u64 << bit_idx);
+         loop {
+             if word != 0 {
+                 let bit = word.trailing_zeros() as usize;
+@@ -93,7 +91,7 @@ impl CarvingMask {
+         }
+         let mut word_idx = from / 64;
+         let bit_idx = from % 64;
+-        let mut word = (!self.mask[word_idx]) & (!0u64 << bit_idx);
++        let mut word = (!self.mask.get(word_idx).copied().unwrap_or(0)) & (!0u64 << bit_idx);
+         loop {
+             if word != 0 {
+                 let bit = word.trailing_zeros() as usize;
 diff --git a/crates/pumpkin-world/src/generation/feature/features/fossil.rs b/crates/pumpkin-world/src/generation/feature/features/fossil.rs
 index 226ee183..0e774e8b 100644
 --- a/crates/pumpkin-world/src/generation/feature/features/fossil.rs
@@ -683,22 +546,14 @@ index 106a65d5..10f24c74 100644
 +    }
 +}
 diff --git a/crates/pumpkin-world/src/generation/proto_chunk.rs b/crates/pumpkin-world/src/generation/proto_chunk.rs
-index 727a58a3..cc4c8e77 100644
+index 6e90bfd6..16eadb99 100644
 --- a/crates/pumpkin-world/src/generation/proto_chunk.rs
 +++ b/crates/pumpkin-world/src/generation/proto_chunk.rs
-@@ -38,6 +38,7 @@ use super::{
- };
- use crate::biome::{BiomeSupplier, MultiNoiseBiomeSupplier, end::TheEndBiomeSupplier};
- use crate::chunk::format::LightContainer;
-+use crate::chunk::palette::BlockPalette;
- use crate::chunk::{ChunkData, ChunkHeightmapType, ChunkLight};
- use crate::chunk_system::{StagedChunkEnum, generation_cache::SurfaceBiomeNeighborhood};
- use crate::generation::height_limit::HeightLimitView;
-@@ -138,7 +139,12 @@ pub struct ProtoChunk {
+@@ -139,7 +139,12 @@ pub struct ProtoChunk {
      pub z: i32,
      pub default_block: &'static BlockState,
      biome_mixer_seed: i64,
--    pub(crate) flat_block_map: Box<[BlockStateId]>,
+-    pub(crate) flat_block_map: Vec<BlockStateId>,
 +    // Generation retains many surrounding chunks. Keep untouched sections
 +    // uniform and use the same indexed storage as finished chunks.
 +    block_sections: Box<[BlockPalette]>,
@@ -708,49 +563,112 @@ index 727a58a3..cc4c8e77 100644
      pub flat_biome_map: Box<[u8]>,
      pub flat_surface_height_map: [i16; CHUNK_AREA],
      pub flat_ocean_floor_height_map: [i16; CHUNK_AREA],
-@@ -235,8 +241,9 @@ impl ProtoChunk {
+@@ -248,7 +253,9 @@ impl ProtoChunk {
              z,
              default_block,
              biome_mixer_seed,
--            flat_block_map: vec![BlockStateId::AIR; CHUNK_AREA * height as usize]
+-            flat_block_map: Vec::new(),
 +            block_sections: vec![BlockPalette::Homogeneous(BlockStateId::AIR); section_count]
-                 .into_boxed_slice(),
++                .into_boxed_slice(),
 +            noise_blocks: None,
              flat_biome_map: vec![
                  Biome::PLAINS.id;
                  biome_coords::from_block(CHUNK_DIM as i32) as usize
-@@ -506,13 +513,6 @@ impl ProtoChunk {
-         x as usize * CHUNK_DIM as usize + z as usize
+@@ -532,8 +539,7 @@ impl ProtoChunk {
+             }
+ 
+             for scan_local_y in (0..local_y).rev() {
+-                let idx = Self::local_pos_to_block_index(local_x, scan_local_y, local_z);
+-                let Some(&state_id) = self.flat_block_map.get(idx) else {
++                let Some(state_id) = self.block_state_at(local_x, scan_local_y, local_z) else {
+                     continue;
+                 };
+                 if state_id == BlockStateId::AIR {
+@@ -586,8 +592,7 @@ impl ProtoChunk {
+ 
+     pub fn prime_heightmaps(&mut self) {
+         let bottom_y = self.generation_bottom_y() as i32;
+-        let max_populated_y = bottom_y + (self.flat_block_map.len() / CHUNK_AREA) as i32 - 1;
+-        let top_y = (bottom_y + self.generation_height() as i32 - 1).min(max_populated_y);
++        let top_y = bottom_y + self.generation_height() as i32 - 1;
+         let default_y = (self.bottom_y() as i32 - 1) as i16;
+ 
+         for lx in 0..16 {
+@@ -610,8 +615,7 @@ impl ProtoChunk {
+                 self.flat_motion_blocking_no_leaves_height_map[index] = default_y;
+ 
+                 for y in (bottom_y..=col_top_y).rev() {
+-                    let block_index = Self::local_pos_to_block_index(lx, y - bottom_y, lz);
+-                    let Some(&state_id) = self.flat_block_map.get(block_index) else {
++                    let Some(state_id) = self.block_state_at(lx, y - bottom_y, lz) else {
+                         continue;
+                     };
+                     if state_id == BlockStateId::AIR {
+@@ -728,14 +732,36 @@ impl ProtoChunk {
+         is_air(self.get_block_state(local_pos))
      }
  
--    #[inline]
--    const fn local_pos_to_block_index(&self, x: i32, y: i32, z: i32) -> usize {
--        self.height() as usize * CHUNK_DIM as usize * x as usize
--            + CHUNK_DIM as usize * y as usize
--            + z as usize
--    }
--
-     #[inline]
-     #[must_use]
-     pub const fn local_biome_pos_to_biome_index(&self, x: i32, y: i32, z: i32) -> usize {
-@@ -531,8 +531,10 @@ impl ProtoChunk {
++    /// Local block state, `None` outside the chunk's vertical range.
++    #[inline]
++    fn block_state_at(&self, x: i32, y: i32, z: i32) -> Option<BlockStateId> {
++        if y < 0 || y >= i32::from(self.height) || x < 0 || x >= 16 || z < 0 || z >= 16 {
++            return None;
++        }
++        if let Some(blocks) = &self.noise_blocks {
++            return blocks
++                .get((x as usize * self.height as usize + y as usize) * 16 + z as usize)
++                .copied();
++        }
++        self.block_sections
++            .get((y as usize) >> 4)
++            .map(|section| section.get(x as usize, y as usize & 15, z as usize))
++    }
++
      #[inline]
      #[must_use]
      pub fn get_block_state_raw(&self, x: i32, y: i32, z: i32) -> BlockStateId {
--        let index = self.local_pos_to_block_index(x, y, z);
--        self.flat_block_map[index]
+-        debug_assert!((0..i32::from(self.height())).contains(&y));
+-        self.flat_block_map
+-            .get(Self::local_pos_to_block_index(x, y, z))
+-            .copied()
+-            .unwrap_or(BlockStateId::AIR)
 +        if let Some(blocks) = &self.noise_blocks {
-+            return blocks[(x as usize * self.height as usize + y as usize) * 16 + z as usize];
++            return blocks
++                .get((x as usize * self.height as usize + y as usize) * 16 + z as usize)
++                .copied()
++                .unwrap_or(BlockStateId::AIR);
 +        }
-+        self.block_sections[y as usize / 16].get(x as usize, y as usize & 15, z as usize)
++        self.block_sections
++            .get((y as usize) >> 4)
++            .map_or(BlockStateId::AIR, |section| {
++                section.get(x as usize, y as usize & 15, z as usize)
++            })
      }
  
      #[inline]
-@@ -573,8 +575,17 @@ impl ProtoChunk {
-             }
+@@ -757,19 +783,26 @@ impl ProtoChunk {
+             return;
          }
  
--        let index = self.local_pos_to_block_index(local_x, local_y, local_z);
+-        let index = Self::local_pos_to_block_index(local_x, local_y, local_z);
+-        if index >= self.flat_block_map.len() {
+-            if block_state.id == BlockStateId::AIR {
+-                return;
+-            }
+-            let section_end = ((local_y as usize >> 4) + 1) * BlockPalette::VOLUME;
+-            self.flat_block_map
+-                .reserve_exact(section_end - self.flat_block_map.len());
+-            self.flat_block_map.resize(section_end, BlockStateId::AIR);
+-        } else if self.flat_block_map[index] == block_state.id {
++        if self.noise_blocks.is_none()
++            && self.block_sections[local_y as usize / 16].get(
++                local_x as usize,
++                local_y as usize & 15,
++                local_z as usize,
++            ) == block_state.id
++        {
+             return;
+         }
 -        self.flat_block_map[index] = block_state.id;
 +        if let Some(blocks) = &mut self.noise_blocks {
 +            blocks[(local_x as usize * self.height as usize + local_y as usize) * 16
@@ -763,10 +681,10 @@ index 727a58a3..cc4c8e77 100644
 +                block_state.id,
 +            );
 +        }
-     }
  
-     #[inline]
-@@ -869,6 +880,18 @@ impl ProtoChunk {
+         let hm_index = Self::local_position_to_height_map_index(local_x, local_z);
+         self.update_height_map_column(hm_index, local_x, local_y, local_z, y as i16, block_state);
+@@ -1085,6 +1118,18 @@ impl ProtoChunk {
          let volume = *noise_sampler.volume();
          let densities = noise_sampler.sample_density();
  
@@ -785,7 +703,7 @@ index 727a58a3..cc4c8e77 100644
          for z in 0..volume.size_z {
              let block_z = volume.block_z(z);
              for x in 0..volume.size_x {
-@@ -889,6 +912,11 @@ impl ProtoChunk {
+@@ -1105,6 +1150,11 @@ impl ProtoChunk {
                  }
              }
          }
@@ -798,68 +716,56 @@ index 727a58a3..cc4c8e77 100644
  
      pub fn spawn_mobs<T: GenerationCache>(cache: &mut T, block_registry: &dyn WorldPortalExt) {
 diff --git a/crates/pumpkin-world/src/generation/structure/placement.rs b/crates/pumpkin-world/src/generation/structure/placement.rs
-index 250263ff..c96f1ad3 100644
+index ffae5ac0..1c47fb11 100644
 --- a/crates/pumpkin-world/src/generation/structure/placement.rs
 +++ b/crates/pumpkin-world/src/generation/structure/placement.rs
-@@ -10,7 +10,8 @@ use pumpkin_util::{
-     },
+@@ -12,6 +12,7 @@ use pumpkin_util::{
  };
+ use rayon::prelude::*;
  use std::f64::consts::PI;
--use std::sync::OnceLock;
 +use std::sync::atomic::{AtomicUsize, Ordering};
-+use std::sync::{Arc, OnceLock};
+ use std::sync::{Arc, Once, OnceLock};
  
- use crate::ProtoChunk;
- use dashmap::DashMap;
-@@ -31,6 +32,7 @@ pub struct GlobalStructureCache {
+ use crate::biome::{BiomeSupplier, MultiNoiseBiomeSupplier};
+@@ -53,6 +54,8 @@ pub struct GlobalStructureCache {
      /// world seed, so it is computed once here instead of being recomputed for every
      /// surrounding chunk whose structure references overlap it.
-     structure_starts: OnceLock<DashMap<(StructureKeys, i32, i32), Option<StructurePosition>>>,
+     structure_starts: OnceLock<DashMap<(StructureKeys, i32, i32), CachedStructureStart>>,
++    /// Memoized starts inserted so far, used to pace eviction of finished entries.
 +    inserted_starts: AtomicUsize,
  }
- impl GlobalStructureCache {
-     /// Creates a new, empty global structure cache.
-@@ -39,6 +41,7 @@ impl GlobalStructureCache {
-         Self {
-             stronghold_chunks: OnceLock::new(),
+ 
+ struct StrongholdJob {
+@@ -87,6 +90,7 @@ impl GlobalStructureCache {
+             stronghold_job_started: Once::new(),
+             stronghold_bounds: OnceLock::new(),
              structure_starts: OnceLock::new(),
 +            inserted_starts: AtomicUsize::new(0),
          }
      }
  
-@@ -66,8 +69,29 @@ impl GlobalStructureCache {
-             return cached.value().clone();
-         }
-         let computed = compute();
--        cache.insert((key, chunk_x, chunk_z), computed.clone());
--        computed
-+        // Concurrent requests must share the same collector: generation deduplicates
-+        // structure references by Arc identity.
-+        let result = cache
-+            .entry((key, chunk_x, chunk_z))
-+            .or_insert(computed)
-+            .clone();
+@@ -211,7 +215,19 @@ impl GlobalStructureCache {
+             || cache.entry(cache_key).or_default().value().clone(),
+             |cached| cached.value().clone(),
+         );
+-        start.get_or_init(compute).clone()
++        let result = start.get_or_init(compute).clone();
 +        if self.inserted_starts.fetch_add(1, Ordering::Relaxed) % 256 == 255 && cache.len() > 2048 {
 +            self.evict_unused_starts();
 +        }
 +        result
 +    }
 +
++    /// Drops finished starts that no generation task still references. They are
++    /// recomputed from the world seed and start chunk if a chunk needs them again.
 +    fn evict_unused_starts(&self) {
 +        if let Some(cache) = self.structure_starts.get() {
-+            // Active generation keeps its own Arc. Never replace a collector that
-+            // another chunk can still use; idle placements can be recomputed from
-+            // their world seed and start coordinates.
-+            cache.retain(|_, position| {
-+                position
-+                    .as_ref()
-+                    .is_some_and(|position| Arc::strong_count(&position.collector) > 1)
-+            });
++            cache.retain(|_, start| Arc::strong_count(start) > 1 || start.get().is_none());
 +        }
      }
  
-     /// Retrieves the list of chunk coordinates for Concentric Ring structures.
-@@ -450,3 +474,77 @@ mod tests {
+     /// Calculates the 128 ring positions matching vanilla Minecraft's
+@@ -817,3 +833,77 @@ mod tests {
          ));
      }
  }
@@ -951,7 +857,7 @@ index a7f29d8d..ca0dc47d 100644
                      Rotation::None,
                      Rotation::Clockwise90,
 diff --git a/crates/pumpkin-world/src/generation/structure/structures/end_city/mod.rs b/crates/pumpkin-world/src/generation/structure/structures/end_city/mod.rs
-index 8089b3e6..9bb82ed9 100644
+index 475a8052..d8261a8d 100644
 --- a/crates/pumpkin-world/src/generation/structure/structures/end_city/mod.rs
 +++ b/crates/pumpkin-world/src/generation/structure/structures/end_city/mod.rs
 @@ -98,7 +98,7 @@ impl EndCityTemplatePiece {
@@ -963,12 +869,8 @@ index 8089b3e6..9bb82ed9 100644
              let palette = &self.descriptor.template.palette[block.state as usize];
              if matches!(
                  palette.name.as_str(),
-@@ -117,10 +117,10 @@ impl EndCityTemplatePiece {
-                 continue;
-             };
-             chunk.set_block_state(position.x, position.y, position.z, state);
--            Self::place_block_entity(chunk, palette, block.nbt.as_ref(), position, random);
-+            Self::place_block_entity(chunk, palette, block.nbt.as_deref(), position, random);
+@@ -120,7 +120,7 @@ impl EndCityTemplatePiece {
+             Self::place_block_entity(chunk, palette, block.nbt.as_ref(), position, random);
          }
  
 -        for block in &self.descriptor.template.blocks {
@@ -977,7 +879,7 @@ index 8089b3e6..9bb82ed9 100644
              if palette.name != "minecraft:structure_block" {
                  continue;
 diff --git a/crates/pumpkin-world/src/generation/structure/structures/igloo.rs b/crates/pumpkin-world/src/generation/structure/structures/igloo.rs
-index 9130b462..36399302 100644
+index 9130b462..752d83dc 100644
 --- a/crates/pumpkin-world/src/generation/structure/structures/igloo.rs
 +++ b/crates/pumpkin-world/src/generation/structure/structures/igloo.rs
 @@ -190,7 +190,7 @@ impl IglooPiece {
@@ -989,30 +891,8 @@ index 9130b462..36399302 100644
              let palette_entry = &self.template.palette[block.state as usize];
  
              let local_pos =
-@@ -226,7 +226,7 @@ impl IglooPiece {
-                 continue;
-             }
- 
--            let mut block_entity_nbt = block.nbt.clone();
-+            let mut block_entity_nbt = block.nbt.as_deref().cloned();
-             let placed_entry = palette_entry.clone();
- 
-             let Some(state) = BlockStateResolver::resolve(&placed_entry, rotation, mirror) else {
-diff --git a/crates/pumpkin-world/src/generation/structure/structures/jigsaw.rs b/crates/pumpkin-world/src/generation/structure/structures/jigsaw.rs
-index ef4f2887..17adbfbf 100644
---- a/crates/pumpkin-world/src/generation/structure/structures/jigsaw.rs
-+++ b/crates/pumpkin-world/src/generation/structure/structures/jigsaw.rs
-@@ -310,7 +310,7 @@ impl PoolElementKind {
-                     return Vec::new();
-                 };
-                 let mut jigsaws = Vec::new();
--                for block in &template.blocks {
-+                for block in template.blocks.iter() {
-                     if let Some(jigsaw) = JigsawBlock::from_template_block(
-                         block,
-                         &template.palette[block.state as usize],
 diff --git a/crates/pumpkin-world/src/generation/structure/structures/mansion/mod.rs b/crates/pumpkin-world/src/generation/structure/structures/mansion/mod.rs
-index e4cb4903..53b67b4a 100644
+index 347daa7f..1d87041e 100644
 --- a/crates/pumpkin-world/src/generation/structure/structures/mansion/mod.rs
 +++ b/crates/pumpkin-world/src/generation/structure/structures/mansion/mod.rs
 @@ -276,7 +276,7 @@ impl MansionTemplatePiece {
@@ -1024,20 +904,11 @@ index e4cb4903..53b67b4a 100644
              let palette = &self.template.palette[template_block.state as usize];
              let position = self.world_position(template_block.pos);
              if !chunk_box.contains_pos(&position) {
-@@ -313,7 +313,7 @@ impl MansionTemplatePiece {
-             Self::place_block_entity(
-                 chunk,
-                 palette,
--                template_block.nbt.as_ref(),
-+                template_block.nbt.as_deref(),
-                 position,
-                 random,
-             );
 diff --git a/crates/pumpkin-world/src/generation/structure/structures/nether_fossil.rs b/crates/pumpkin-world/src/generation/structure/structures/nether_fossil.rs
-index 73047f6d..da14d13c 100644
+index 0cd83b67..f692945d 100644
 --- a/crates/pumpkin-world/src/generation/structure/structures/nether_fossil.rs
 +++ b/crates/pumpkin-world/src/generation/structure/structures/nether_fossil.rs
-@@ -182,10 +182,10 @@ impl NetherFossilPiece {
+@@ -171,7 +171,7 @@ impl NetherFossilPiece {
              &mut context_rng,
          );
  
@@ -1045,13 +916,9 @@ index 73047f6d..da14d13c 100644
 +        for block in self.template.blocks.iter() {
              let palette_entry = &self.template.palette[block.state as usize];
  
--            let mut block_entity_nbt = block.nbt.clone();
-+            let mut block_entity_nbt = block.nbt.as_deref().cloned();
-             let placed_entry = palette_entry.clone();
- 
-             let Some(state) = BlockStateResolver::resolve(&placed_entry, rotation, mirror) else {
+             let mut block_entity_nbt = block.nbt.clone();
 diff --git a/crates/pumpkin-world/src/generation/structure/structures/ocean_ruin.rs b/crates/pumpkin-world/src/generation/structure/structures/ocean_ruin.rs
-index 5823f93b..abe91eba 100644
+index f058d598..4b555967 100644
 --- a/crates/pumpkin-world/src/generation/structure/structures/ocean_ruin.rs
 +++ b/crates/pumpkin-world/src/generation/structure/structures/ocean_ruin.rs
 @@ -459,7 +459,7 @@ impl StructurePieceBase for OceanRuinPiece {
@@ -1064,10 +931,10 @@ index 5823f93b..abe91eba 100644
  
              if palette_entry.name == "minecraft:structure_void"
 diff --git a/crates/pumpkin-world/src/generation/structure/structures/ruined_portal.rs b/crates/pumpkin-world/src/generation/structure/structures/ruined_portal.rs
-index 404a63b2..a486ec2a 100644
+index 9aa79710..aa280939 100644
 --- a/crates/pumpkin-world/src/generation/structure/structures/ruined_portal.rs
 +++ b/crates/pumpkin-world/src/generation/structure/structures/ruined_portal.rs
-@@ -293,10 +293,10 @@ impl RuinedPortalPiece {
+@@ -454,7 +454,7 @@ impl RuinedPortalPiece {
              &mut context_rng,
          );
  
@@ -1075,13 +942,9 @@ index 404a63b2..a486ec2a 100644
 +        for block in self.template.blocks.iter() {
              let palette_entry = &self.template.palette[block.state as usize];
  
--            let mut block_entity_nbt = block.nbt.clone();
-+            let mut block_entity_nbt = block.nbt.as_deref().cloned();
-             let placed_entry = palette_entry.clone();
- 
-             let Some(mut state) = BlockStateResolver::resolve(&placed_entry, rotation, mirror)
+             let mut block_entity_nbt = block.nbt.clone();
 diff --git a/crates/pumpkin-world/src/generation/structure/structures/shipwreck.rs b/crates/pumpkin-world/src/generation/structure/structures/shipwreck.rs
-index 53ced600..02977547 100644
+index 9edf08e7..cfc80935 100644
 --- a/crates/pumpkin-world/src/generation/structure/structures/shipwreck.rs
 +++ b/crates/pumpkin-world/src/generation/structure/structures/shipwreck.rs
 @@ -307,7 +307,7 @@ impl StructurePieceBase for ShipwreckPiece {
@@ -1093,7 +956,7 @@ index 53ced600..02977547 100644
              let palette_entry = &self.template.palette[block.state as usize];
  
              if palette_entry.name == "minecraft:structure_block"
-@@ -393,7 +393,7 @@ impl StructurePieceBase for ShipwreckPiece {
+@@ -394,7 +394,7 @@ impl StructurePieceBase for ShipwreckPiece {
          }
  
          // Process data markers
@@ -1103,53 +966,43 @@ index 53ced600..02977547 100644
              if palette_entry.name == "minecraft:structure_block"
                  && let Some(nbt) = &block.nbt
 diff --git a/crates/pumpkin-world/src/generation/structure/template/mod.rs b/crates/pumpkin-world/src/generation/structure/template/mod.rs
-index 5e1f6636..aa793800 100644
+index 798484c8..d8e413b6 100644
 --- a/crates/pumpkin-world/src/generation/structure/template/mod.rs
 +++ b/crates/pumpkin-world/src/generation/structure/template/mod.rs
-@@ -117,7 +117,7 @@ pub fn place_template_with_options(
+@@ -119,7 +119,7 @@ pub fn place_template_with_options(
      let mut context_rng = LegacyRand::from_seed(hash_block_pos(world_x, origin.y, world_z) as u64);
      let mut context = processor::ProcessorContext::new(origin, processors, &mut context_rng);
  
 -    for block in &template.blocks {
 +    for block in template.blocks.iter() {
-         let palette_entry = &template.palette[block.state as usize];
+         // Rotate block position within template bounds
+         let local_pos = rotation.transform_pos(block.pos, template.size);
  
-         // Structure blocks are data markers.
-@@ -125,7 +125,7 @@ pub fn place_template_with_options(
-             continue;
-         }
- 
--        let mut block_entity_nbt = block.nbt.clone();
-+        let mut block_entity_nbt = block.nbt.as_deref().cloned();
-         let mut placed_entry = palette_entry.clone();
- 
-         // Jigsaw blocks are replaced during template processing, before block entities are
 diff --git a/crates/pumpkin-world/src/generation/structure/template/structure_template.rs b/crates/pumpkin-world/src/generation/structure/template/structure_template.rs
-index 211c79e9..bd040677 100644
+index 2cb8fba5..e2fff79a 100644
 --- a/crates/pumpkin-world/src/generation/structure/template/structure_template.rs
 +++ b/crates/pumpkin-world/src/generation/structure/template/structure_template.rs
-@@ -4,6 +4,7 @@
+@@ -4,7 +4,7 @@
  //! into a runtime representation with palettes, entities, block info, and transformations.
  
  use std::io::Cursor;
-+use std::sync::Arc;
+-use std::sync::OnceLock;
++use std::sync::{Arc, OnceLock};
  
  use pumpkin_data::{Mirror, Rotation};
  use pumpkin_nbt::{compound::NbtCompound, nbt_compress::read_gzip_compound_tag, tag::NbtTag};
-@@ -195,9 +196,9 @@ pub struct StructureTemplate {
-     pub size: Vector3<i32>,
-     pub author: String,
- 
--    // Backward-compatible fields
+@@ -215,8 +215,8 @@ pub struct StructureTemplate {
+     // TODO: make these fields private with accessors. They are public now, so a
+     // caller can change them after the jigsaw cache is filled. The cache then
+     // goes stale. `load()` resets the cache, but a direct mutation does not.
 -    pub palette: Vec<PaletteEntry>,
 -    pub blocks: Vec<TemplateBlock>,
-+    // Views of the first palette. Both APIs share the same indexed storage.
 +    pub palette: Arc<[PaletteEntry]>,
 +    pub blocks: Arc<[TemplateBlock]>,
      pub entities: Vec<TemplateEntity>,
- }
  
-@@ -332,6 +333,20 @@ pub struct StructureBlockInfo {
+     /// Jigsaw blocks parsed from the flat `blocks`/`palette` view, computed lazily
+@@ -411,6 +411,20 @@ pub struct StructureBlockInfo {
      pub nbt: Option<NbtCompound>,
  }
  
@@ -1170,7 +1023,7 @@ index 211c79e9..bd040677 100644
  impl StructureBlockInfo {
      #[must_use]
      pub const fn new(pos: Vector3<i32>, state: PaletteEntry, nbt: Option<NbtCompound>) -> Self {
-@@ -422,41 +437,61 @@ impl JigsawBlockInfo {
+@@ -501,41 +515,61 @@ impl JigsawBlockInfo {
  /// Represents a palette of block placements within a template.
  #[derive(Debug, Clone)]
  pub struct Palette {
@@ -1190,7 +1043,7 @@ index 211c79e9..bd040677 100644
 +            .map(|block| TemplateBlock {
 +                pos: block.pos,
 +                state: palette.id_for(block.state),
-+                nbt: block.nbt.map(Arc::new),
++                nbt: block.nbt,
 +            })
 +            .collect();
          Self {
@@ -1211,7 +1064,7 @@ index 211c79e9..bd040677 100644
 +        StructureBlockInfoRef {
 +            pos: block.pos,
 +            state: &self.entries[block.state as usize],
-+            nbt: block.nbt.as_deref(),
++            nbt: block.nbt.as_ref(),
 +        }
      }
  
@@ -1246,7 +1099,7 @@ index 211c79e9..bd040677 100644
      }
  }
  
-@@ -507,11 +542,11 @@ impl SimplePalette {
+@@ -586,7 +620,7 @@ impl SimplePalette {
  }
  
  /// A single block placement in the template (legacy format).
@@ -1255,12 +1108,7 @@ index 211c79e9..bd040677 100644
  pub struct TemplateBlock {
      pub pos: Vector3<i32>,
      pub state: u32,
--    pub nbt: Option<NbtCompound>,
-+    pub nbt: Option<Arc<NbtCompound>>,
- }
- 
- /// An entity to spawn when placing the template (legacy format).
-@@ -842,7 +877,7 @@ impl StructureTemplate {
+@@ -952,7 +986,7 @@ impl StructureTemplate {
                      result.push(StructureBlockInfo::new(
                          block_pos,
                          block_info.state.rotate(settings.get_rotation()),
@@ -1269,7 +1117,18 @@ index 211c79e9..bd040677 100644
                      ));
                  }
              }
-@@ -971,81 +1006,71 @@ impl StructureTemplate {
+@@ -1067,8 +1101,8 @@ impl StructureTemplate {
+             size,
+             author,
+             name: None,
+-            palette: Vec::new(),
+-            blocks: Vec::new(),
++            palette: Arc::default(),
++            blocks: Arc::default(),
+             entities: Vec::new(),
+             jigsaw_blocks_cache: OnceLock::new(),
+         };
+@@ -1161,81 +1195,68 @@ impl StructureTemplate {
          palette_list: &[NbtTag],
          block_list: &[NbtTag],
      ) -> Result<(), TemplateError> {
@@ -1346,10 +1205,7 @@ index 211c79e9..bd040677 100644
 +            blocks.push(TemplateBlock {
 +                pos: Vector3::new(pos[0], pos[1], pos[2]),
 +                state,
-+                nbt: block_compound
-+                    .get_compound(Self::BLOCK_TAG_NBT)
-+                    .cloned()
-+                    .map(Arc::new),
++                nbt: block_compound.get_compound(Self::BLOCK_TAG_NBT).cloned(),
 +            });
          }
 -
@@ -1395,7 +1251,7 @@ index 211c79e9..bd040677 100644
      fn is_full_cube_block(name: &str) -> bool {
          let stripped = name.strip_prefix("minecraft:").unwrap_or(name);
          !(stripped.contains("air")
-@@ -1066,48 +1091,13 @@ impl StructureTemplate {
+@@ -1256,48 +1277,13 @@ impl StructureTemplate {
              || stripped.contains("scaffolding"))
      }
  
@@ -1448,7 +1304,7 @@ index 211c79e9..bd040677 100644
          }
  
          self.entities = self
-@@ -1140,7 +1130,7 @@ impl StructureTemplate {
+@@ -1330,7 +1316,7 @@ impl StructureTemplate {
              let mut block_list = Vec::new();
              let main_palette_blocks = self.palettes[0].blocks();
  
@@ -1457,7 +1313,7 @@ index 211c79e9..bd040677 100644
                  let mut block_tag = NbtCompound::new();
                  let pos_tags = vec![
                      NbtTag::Int(block_info.pos.x),
-@@ -1152,14 +1142,15 @@ impl StructureTemplate {
+@@ -1342,14 +1328,15 @@ impl StructureTemplate {
                  let id = palettes[0].id_for(block_info.state.clone());
                  block_tag.put_int(Self::BLOCK_TAG_STATE, id as i32);
  
@@ -1475,7 +1331,7 @@ index 211c79e9..bd040677 100644
                      palettes[p].add_mapping(state, id as usize);
                  }
              }
-@@ -1263,7 +1254,7 @@ impl StructureTemplate {
+@@ -1453,7 +1440,7 @@ impl StructureTemplate {
      }
  
      #[must_use]
@@ -1484,8 +1340,8 @@ index 211c79e9..bd040677 100644
          self.blocks.len()
      }
  
-@@ -1282,6 +1273,102 @@ impl StructureTemplate {
- mod tests {
+@@ -1474,6 +1461,102 @@ mod tests {
+ 
      use super::*;
  
 +    fn assert_same_blocks(before: &Palette, after: &Palette) {
@@ -1588,7 +1444,7 @@ index 211c79e9..bd040677 100644
      fn palette_entry_creation() {
          let entry = PaletteEntry::new("minecraft:stone".to_string());
 diff --git a/crates/pumpkin-world/src/generation/structure/template/template_piece.rs b/crates/pumpkin-world/src/generation/structure/template/template_piece.rs
-index e3f9357b..68c33f67 100644
+index 83b086c1..005751cc 100644
 --- a/crates/pumpkin-world/src/generation/structure/template/template_piece.rs
 +++ b/crates/pumpkin-world/src/generation/structure/template/template_piece.rs
 @@ -176,7 +176,7 @@ impl TemplatePiece {
@@ -1597,78 +1453,6 @@ index e3f9357b..68c33f67 100644
  
 -        for block in &self.template.blocks {
 +        for block in self.template.blocks.iter() {
-             let palette_entry = &self.template.palette[block.state as usize];
+             // Transform position to world coordinates
+             let world_pos = self.transform_pos(block.pos);
  
-             // Structure blocks are data markers
-@@ -185,7 +185,7 @@ impl TemplatePiece {
-             }
- 
-             let mut placed_entry = palette_entry.clone();
--            let mut block_entity_nbt = block.nbt.clone();
-+            let mut block_entity_nbt = block.nbt.as_deref().cloned();
- 
-             // Jigsaw blocks are replaced with final_state
-             if palette_entry.name == "minecraft:jigsaw" {
-diff --git a/crates/pumpkin-world/src/lighting/engine.rs b/crates/pumpkin-world/src/lighting/engine.rs
-index 47318e43..d28e77f3 100644
---- a/crates/pumpkin-world/src/lighting/engine.rs
-+++ b/crates/pumpkin-world/src/lighting/engine.rs
-@@ -786,6 +786,10 @@ impl LightEngine {
- 
-         self.block_light.clear();
-         self.sky_light.clear();
-+        let light = &mut cache.get_center_chunk_mut().light;
-+        for section in light.sky_light.iter_mut().chain(&mut light.block_light) {
-+            section.compact();
-+        }
-     }
- 
-     pub fn update_block_light(
-diff --git a/crates/pumpkin/src/entity/ai/pathfinder/binary_heap.rs b/crates/pumpkin/src/entity/ai/pathfinder/binary_heap.rs
-index 5bf1caa5..e6990a67 100644
---- a/crates/pumpkin/src/entity/ai/pathfinder/binary_heap.rs
-+++ b/crates/pumpkin/src/entity/ai/pathfinder/binary_heap.rs
-@@ -19,8 +19,8 @@ pub struct BinaryHeap {
- impl BinaryHeap {
-     #[must_use]
-     pub fn new() -> Self {
--        let mut heap = Vec::with_capacity(1024);
--        heap.push(None);
-+        // Most navigators are idle. Reserve nodes when a search actually needs them.
-+        let heap = vec![None];
- 
-         Self {
-             heap,
-@@ -238,3 +238,32 @@ impl Default for BinaryHeap {
-         Self::new()
-     }
- }
-+
-+#[cfg(test)]
-+mod tests {
-+    use super::{BinaryHeap, Node};
-+    use pumpkin_util::math::position::BlockPos;
-+
-+    #[test]
-+    fn idle_heaps_grow_without_changing_pathfinding_order() {
-+        let mut heap = BinaryHeap::new();
-+        assert!(heap.heap.capacity() < 1024);
-+        assert!(heap.is_empty());
-+        for x in (0..1500).rev() {
-+            let mut node = Node::new(BlockPos::new(x, 0, 0));
-+            node.f = x as f32;
-+            heap.insert(node);
-+        }
-+        for x in 0..1500 {
-+            assert_eq!(heap.pop().unwrap().pos, BlockPos::new(x, 0, 0));
-+        }
-+        assert!(heap.pop().is_none());
-+        heap.clear();
-+        assert!(heap.get_heap().is_empty());
-+        let mut node = Node::new(BlockPos::new(42, 0, 0));
-+        node.f = 1.0;
-+        heap.insert(node);
-+        assert_eq!(heap.drain().len(), 1);
-+        assert!(heap.is_empty());
-+    }
-+}

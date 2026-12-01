@@ -55,10 +55,10 @@ through epoll readiness and Pumpkin's normal accept loop, reporting the bound
 address and an unspecified peer.
 
 The Java packet reader runs while the player's spawn terrain loads, so client
-ticks are rate-limited as they arrive. Keep-alive replies are handled during
-loading, while gameplay waits in a queue of at most 4096 packets and 2 MiB of
-payload until spawning finishes. This prevents loading delays from turning
-ordinary client traffic into an apparent packet flood or a connection timeout.
+ticks are rate-limited as they arrive. Gameplay packets wait in the player's
+inbound queue, which the tick drains 64 at a time. This prevents loading delays
+from turning ordinary client traffic into an apparent packet flood or a
+connection timeout.
 
 One wasm instance serves the isolate, so one object hosts one server at a time;
 `WORLD_NAME` selects it. When the last connection closes, the server root saves
@@ -76,9 +76,9 @@ dispatch generation onto Rayon. Save batches await queue capacity; shutdown
 drains results with an elapsed-time timeout before the final flush. Bounded CPU
 tasks use regular Tokio tasks because `spawn_blocking` requires OS threads.
 
-Structure templates store palette indices and share their block arrays between
-the placement and query APIs. Block-entity NBT is shared until a placement needs
-an owned copy. Generation chunks retain uniform or indexed sections; only the
+Structure templates store palette indices and share their block and palette
+arrays between the placement and query APIs. Queries borrow descriptions and NBT,
+which are cloned only when a placement writes them. Generation chunks retain uniform or indexed sections; only the
 active noise pass uses a temporary dense block buffer. This keeps the generation
 neighborhood compact without changing its dependency rules. Emscripten grows
 memory in 2 MiB increments, configured by `build.rs`, while retaining the 8 MiB
@@ -111,8 +111,8 @@ The world name comes from `WORLD_NAME` in `worker.config.json`.
   count, last shutdown save time, reconnect deadline, and effective settings.
 
 Runtime statistics include Wasm capacity and allocator in-use/free/arena bytes.
-They also expose players still loading, queued incoming packets, and outstanding
-keep-alive requests to distinguish slow spawning from a stalled connection.
+They also expose each player's queued incoming packets and outstanding keep-alive
+requests to distinguish a stalled connection from a busy tick.
 Allocator counters include allocation metadata and unused container capacity;
 Wasm capacity additionally includes static data, stack, and growth headroom.
 

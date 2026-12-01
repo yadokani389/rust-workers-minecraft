@@ -47,6 +47,28 @@ The optional Worker variable also makes new playable worlds reproducible; existi
 worlds keep the seed in their saved metadata. Without it, new worlds use a random
 seed as before.
 
+## Updating the pinned Pumpkin release
+
+The pin is a Pumpkin release tag in `scripts/setup.sh`; [dependency
+pins](dependencies.md) records it and how to regenerate the two patches.
+`setup.sh` refuses to repin a checkout that has local changes. Preserve the old
+one first by renaming it to a path that does not exist yet, for example
+`[ ! -e .work/pumpkin-26.2 ] && mv .work/pumpkin .work/pumpkin-26.2`, then run
+`bash scripts/setup.sh --sources-only`. `.work/` is ignored, so the preserved
+checkout is never committed.
+
+Pumpkin compiles the release's vanilla data from `assets/datapack`, which its
+build script downloads or extracts from a server jar named by
+`PUMPKIN_MINECRAFT_SERVER_JAR`. A build without either fails before compiling
+`pumpkin-data`; the checkout's `.gitignore` covers `assets/datapack/`, so staged
+data is never committed.
+
+World format follows the game version. Pumpkin 26.3 writes data version 5023
+where 26.2 wrote 4903. Opening an existing world with 26.3 upgrades it in
+place, and it stays incompatible with 26.2 afterwards. Copy the world under
+`.data/workers/server/` before a first 26.3 run if a rollback has to stay
+possible, and do not point an older Worker at the upgraded copy.
+
 ## The player bridge
 
 `bridge/` is the native program a player runs instead of connecting to the Worker

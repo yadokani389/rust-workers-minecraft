@@ -23,8 +23,9 @@ wasm-bindgen-futures = "0.4.79"
 js-sys = "0.3.106"
 web-sys = { version = "0.3.106", features = ["AbortController", "AbortSignal", "ReadableStream", "StreamPipeOptions", "WritableStream", "console"] }
 tokio = { version = "1", default-features = false, features = ["rt", "macros", "sync", "time", "net", "io-util"] }
-pumpkin = { path = ".work/pumpkin/crates/pumpkin", default-features = false, features = ["single-threaded"] }
+pumpkin-core = { path = ".work/pumpkin/crates/pumpkin-core", default-features = false, features = ["single-threaded"] }
 pumpkin-config = { path = ".work/pumpkin/crates/pumpkin-config", default-features = false }
+pumpkin-data = { path = ".work/pumpkin/crates/pumpkin-data" }
 pumpkin-world = { path = ".work/pumpkin/crates/pumpkin-world", default-features = false, features = ["single-threaded"] }
 rayon = "1.12"
 serde_json = "1"

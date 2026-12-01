@@ -11,6 +11,9 @@ pub fn configuration(settings: &Settings) -> (BasicConfiguration, AdvancedConfig
     if let Some(seed) = &settings.seed {
         basic.seed = seed.as_str().into();
     }
+    // 26.3 protects the spawn area by default; the pinned 26.2 build had no such
+    // rule, so players could always edit blocks near spawn.
+    basic.spawn_protection = 0;
 
     let mut adv = AdvancedConfiguration::default();
     // Offline Java server with a bounded view distance. The listener binds the
@@ -29,9 +32,11 @@ pub fn configuration(settings: &Settings) -> (BasicConfiguration, AdvancedConfig
     adv.networking.bedrock.online_mode = false;
     adv.networking.bedrock.authentication.enabled = false;
     adv.networking.query.enabled = false;
-    adv.networking.rcon.enabled = false;
     adv.networking.lan_broadcast.enabled = false;
+    adv.networking.management.enabled = false;
     adv.plugins.enabled = false;
+    // The update checker would resolve DNS and fetch GitHub on the single event loop.
+    adv.update_checker.enabled = false;
     adv.commands.use_console = false;
     // A negative threshold disables packet compression.
     adv.networking.java.compression.enabled = settings.compression_threshold >= 0;

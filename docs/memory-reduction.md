@@ -5,10 +5,12 @@ The optimized server runs on standard SQLite-backed Durable Objects.
 Storage and cache optimizations are maintained in
 [`pumpkin-memory.patch`](../patches/pumpkin-memory.patch). Scheduler and network
 queue changes live in the embedding patch alongside their runtime integration.
-Setup applies both to the pinned Pumpkin revision.
+Setup applies both to the pinned Pumpkin release. The measurements below were
+recorded with the 26.2 pin; re-run the memory probe after changing the pin.
 
 Structure templates share indexed block arrays and store block-state descriptions
-once per palette. Block-entity NBT is shared until placement needs a mutable copy.
+once per palette. Placement borrows block-entity NBT and clones it only when it
+writes the entity.
 Generation chunks retain uniform or indexed sections; a temporary dense buffer
 keeps the active noise pass efficient. Emscripten grows memory in 2 MiB increments
 while retaining the 8 MiB stack.

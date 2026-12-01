@@ -10,29 +10,6 @@ fi
 require_node
 mkdir -p "$WORK"
 
-checkout() { # name url branch commit
-  local name="$1" url="$2" branch="$3" commit="$4" dir="$WORK/$1"
-  if [ ! -d "$dir/.git" ] && [ ! -f "$dir/.git" ]; then
-    if [ -e "$dir" ]; then
-      echo "error: $dir exists but is not a Git checkout." >&2
-      exit 1
-    fi
-    git clone --filter=blob:none --branch "$branch" --single-branch "$url" "$dir"
-  fi
-  if [ "$(git -C "$dir" rev-parse HEAD)" != "$commit" ]; then
-    # Submodule pointers move with the pin and are not local changes.
-    if [ -n "$(git -C "$dir" status --porcelain --ignore-submodules=all)" ]; then
-      echo "error: refusing to repin modified checkout $dir; preserve your changes first." >&2
-      exit 1
-    fi
-    if ! git -C "$dir" cat-file -e "$commit^{commit}" 2>/dev/null; then
-      git -C "$dir" fetch --filter=blob:none origin "$branch"
-    fi
-    git -C "$dir" switch --detach "$commit"
-  fi
-  echo "  $name @ $commit"
-}
-
 checkout_tag() { # name url tag
   local name="$1" url="$2" tag="$3" dir="$WORK/$1"
   if [ ! -d "$dir/.git" ] && [ ! -f "$dir/.git" ]; then
@@ -67,7 +44,7 @@ apply_patch() {
 }
 
 echo "==> Pinned dependencies"
-checkout pumpkin https://github.com/Pumpkin-MC/Pumpkin master b5b9b9d7010e793806a83c495af223c67e1d35ee
+checkout_tag pumpkin https://github.com/Pumpkin-MC/Pumpkin "0.2.2+26.3-26.60"
 apply_patch pumpkin pumpkin-emscripten.patch
 apply_patch pumpkin pumpkin-memory.patch
 

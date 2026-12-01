@@ -9,16 +9,17 @@ worker-build provisions its own Emscripten and wasm-bindgen CLI under
 
 | Component | Source / ref | Commit or tag | Local changes or purpose |
 | --- | --- | --- | --- |
-| pumpkin | [master](https://github.com/Pumpkin-MC/Pumpkin) | `b5b9b9d7010e793806a83c495af223c67e1d35ee` | Checkout under `.work/pumpkin`: headless embedding, shared async scheduler, restartable stop signal, compact templates/generation chunks, and build-script fixes |
+| pumpkin | [release](https://github.com/Pumpkin-MC/Pumpkin) | tag `0.2.2+26.3-26.60` (`eda69440e6369c5f8a05c3f69fc809c40dab93a6`) | Checkout under `.work/pumpkin`: headless embedding, cooperative chunk scheduler, async ticker, restartable stop signal, packed palettes and compact generation chunks, and build-script fixes |
 | tokio | [guybedford/tokio](https://github.com/guybedford/tokio) | tag `1.53.1-cf.emscripten` | `LocalEventLoop` (tokio-rs/tokio#8484) and `net` over epoll on Emscripten; a `[patch.crates-io]` git dependency; unmodified |
 | emscripten | [guybedford/emscripten](https://github.com/guybedford/emscripten) | tag `6.0.10-cf.emscripten` | The 6.0.10 release plus emscripten-core/emscripten#27547 (epoll listeners on the host loop) and #27742 (async DNS lookup). worker-build installs emsdk 6.0.10 and applies these as its bundled patches |
 
-The Pumpkin patches are relative to the pinned commit above. Setup checks
+The Pumpkin patches are relative to the pinned tag above. Setup checks
 reverse application before applying a patch and refuses to repin a modified
 checkout.
 
 Pumpkin has two patches: `pumpkin-emscripten.patch` for embedding/runtime support,
-followed by `pumpkin-memory.patch` for compact templates and generation chunks.
+followed by `pumpkin-memory.patch` for packed palettes and compact templates and
+generation chunks.
 They currently modify separate files and are both based on the pinned upstream
 commit.
 
@@ -71,26 +72,30 @@ upstream base from the repository root. Write it under `.work/` to preserve the
 commit description at the top of the maintained patch:
 
 ```sh
-git -C .work/pumpkin add -N crates/pumpkin/src/net/bedrock/nethernet_stub.rs
-git -C .work/pumpkin diff b5b9b9d7010e793806a83c495af223c67e1d35ee -- \
+git -C .work/pumpkin add -N crates/pumpkin-core/src/net/bedrock/nethernet_stub.rs \
+  crates/pumpkin-core/src/net/management_stub.rs
+git -C .work/pumpkin diff eda69440e6369c5f8a05c3f69fc809c40dab93a6 -- \
   . ':(exclude)Cargo.lock' ':(exclude)crates/pumpkin-world/src/generation' \
+  ':(exclude)crates/pumpkin-world/src/chunk/palette.rs' \
   > .work/pumpkin-emscripten.diff
-git -C .work/pumpkin diff b5b9b9d7010e793806a83c495af223c67e1d35ee -- \
-  crates/pumpkin-world/src/generation > .work/pumpkin-memory.diff
+git -C .work/pumpkin diff eda69440e6369c5f8a05c3f69fc809c40dab93a6 -- \
+  crates/pumpkin-world/src/generation crates/pumpkin-world/src/chunk/palette.rs \
+  > .work/pumpkin-memory.diff
 ```
 
 Replace the corresponding patch's contents from its first `diff --git` line onward
 with the new diff. Update the subject, description, and `Base-commit` when the scope
 or pinned revision changes.
 
-The Pumpkin path filters reflect the current separation: all memory-patch files
-are under `crates/pumpkin-world/src/generation/`. Adjust the filters if that scope
-changes, keeping platform support and memory optimizations in their own patches.
+The Pumpkin path filters reflect the current separation: the memory patch owns
+`crates/pumpkin-world/src/generation/` and `crates/pumpkin-world/src/chunk/palette.rs`.
+Adjust the filters if that scope changes, keeping platform support and memory
+optimizations in their own patches.
 
 `git diff` omits untracked files, including files created by existing patches;
-`add -N` above includes `nethernet_stub.rs`. If you add a file in a dependency
-checkout, include it the same way and verify application on a fresh copy of the
-base. Run `bash scripts/test.sh` after runtime changes. Keep unpatched checkouts
+`add -N` above includes `nethernet_stub.rs` and `management_stub.rs`. If you add a
+file in a dependency checkout, include it the same way and verify application on
+a fresh copy of the base. Run `bash scripts/test.sh` after runtime changes. Keep unpatched checkouts
 unmodified. Setup refuses to repin a modified checkout rather than discarding
 local work.
 

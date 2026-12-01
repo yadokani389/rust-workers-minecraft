@@ -146,7 +146,7 @@ export async function play(name, { viewDistance = 32, tickIntervalMs = 50 } = {}
         }
       } else if (state === "configuration") {
         if (id === 2) throw new Error(`${name}: disconnected during configuration`);
-        if (id === 0x0e) send(7, varint(0));
+        if (id === 0x0f) send(7, varint(0));
         if (id === 4 || id === 5) send(id, payload);
         if (id === 3) {
           send(3);
@@ -168,7 +168,7 @@ export async function play(name, { viewDistance = 32, tickIntervalMs = 50 } = {}
               : "server disconnected";
           throw new Error(`${name}: disconnected during Play: ${reason}`);
         }
-        if (id === 0x54) {
+        if (id === 0x56) {
           for (const update of sectionUpdates(payload)) {
             blockUpdates.set(`${update.x},${update.y},${update.z}`, update.state);
           }
@@ -177,21 +177,25 @@ export async function play(name, { viewDistance = 32, tickIntervalMs = 50 } = {}
           const position = readBlockPosition(payload);
           blockUpdates.set(`${position.x},${position.y},${position.z}`, readVarint(payload, 8)[0]);
         }
-        if (id === 0x2c) {
+        if (id === 0x2d) {
           send(0x1c, payload);
           keepAlives++;
         }
-        if (id === 0x48) {
+        if (id === 0x49) {
           const [teleport, offset] = readVarint(payload);
           position = {
             x: payload.readDoubleBE(offset),
             y: payload.readDoubleBE(offset + 8),
             z: payload.readDoubleBE(offset + 16),
           };
-          send(0, varint(teleport));
+          // Since 26.3 the client echoes the accepted position and rotation.
+          const angles = Buffer.alloc(8);
+          angles.writeFloatBE(payload.readFloatBE(offset + 48), 0);
+          angles.writeFloatBE(payload.readFloatBE(offset + 52), 4);
+          send(0, Buffer.concat([varint(teleport), payload.subarray(offset, offset + 24), angles]));
           teleported = true;
         }
-        if (id === 0x2d) {
+        if (id === 0x2e) {
           assert.ok(payload.length > 8);
           const x = payload.readInt32BE(0),
             z = payload.readInt32BE(4);
@@ -203,7 +207,7 @@ export async function play(name, { viewDistance = 32, tickIntervalMs = 50 } = {}
         }
         // Player-info packets carry profile names. Preserve observations for
         // the two-client test without requiring an entity/render implementation.
-        if (id === 0x46) {
+        if (id === 0x47) {
           // Player Info Update
           for (const candidate of ["ProbeA", "ProbeB"]) {
             if (payload.includes(mcString(candidate))) seenNames.add(candidate);
@@ -271,9 +275,10 @@ export async function play(name, { viewDistance = 32, tickIntervalMs = 50 } = {}
             varint(sequence),
           ]),
         );
+      // 26.3 inserted change-destroy-direction as action 1, so stop is 3.
       action(0, 1);
       await delay(1000);
-      action(2, 2);
+      action(3, 2);
       await waitFor(() => {
         if (failure) throw failure;
         return blockUpdates.get(`${position.x},${position.y},${position.z}`) === 0;

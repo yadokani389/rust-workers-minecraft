@@ -27,7 +27,7 @@ if the server does not require one. The program needs nothing else installed.
 The binaries are unsigned, so macOS Gatekeeper or Windows SmartScreen may ask
 you to allow the first run.
 
-On the same PC, connect **Minecraft Java 26.2** to the address the bridge prints,
+On the same PC, connect **Minecraft Java 26.3** to the address the bridge prints,
 **`127.0.0.1:25565`** by default.
 
 For build and configuration instructions, see
@@ -49,7 +49,7 @@ Emscripten and wasm-bindgen itself. `pnpm run dev` compiles Pumpkin with
 `worker-build --emscripten` and starts Miniflare. The first build takes several
 minutes; later builds use Cargo's cache.
 
-Connect **Minecraft Java 26.2** to **`localhost:25565`**. Status is available at
+Connect **Minecraft Java 26.3** to **`localhost:25565`**. Status is available at
 **http://localhost:8787/**.
 
 The example uses offline mode with encryption disabled and fast packet compression. Local
@@ -75,7 +75,7 @@ cargo run -- ws://127.0.0.1:8787/minecraft 25566
 ```
 
 When the bridge asks for the token, paste the value from `.dev.vars` or press
-Enter if you did not set one. Connect **Minecraft Java 26.2** to `127.0.0.1:25566`. Port `25565`
+Enter if you did not set one. Connect **Minecraft Java 26.3** to `127.0.0.1:25566`. Port `25565`
 is already in use by the local raw TCP listener. The bridge requires `wss://`
 outside loopback.
 

@@ -8,7 +8,9 @@
 
 use crate::{config, handshake, host, memory, settings::Settings};
 use host::{js_error, method, property};
-use pumpkin::{PumpkinServer, data::VanillaData, server::Server};
+use pumpkin_config::TelemetryConfig;
+use pumpkin_core::{PumpkinServer, data::VanillaData, server::Server};
+use pumpkin_data::packet::{CURRENT_MC_VERSION, LOWEST_SUPPORTED_MC_VERSION};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -221,9 +223,8 @@ impl MinecraftWorld {
 }
 
 /// The Java versions the pinned Pumpkin accepts.
-const MIN_PROTOCOL: f64 = 4.0;
-const MAX_PROTOCOL: f64 = 776.0;
-const VERSION_NAME: &str = "1.7.2-26.2";
+const MIN_PROTOCOL: f64 = LOWEST_SUPPORTED_MC_VERSION.protocol_version() as f64;
+const MAX_PROTOCOL: f64 = CURRENT_MC_VERSION.protocol_version() as f64;
 
 impl Shared {
     async fn serve_websocket(self: Rc<Self>, tunnel: JsValue) -> Result<JsValue, JsValue> {
@@ -269,7 +270,7 @@ impl Shared {
             MIN_PROTOCOL
         };
         let json = serde_json::json!({
-            "version": { "name": VERSION_NAME, "protocol": protocol },
+            "version": { "name": CURRENT_MC_VERSION.to_string(), "protocol": protocol },
             "players": { "max": settings.max_players, "online": online },
             "description": { "text": text },
             "enforcesSecureChat": false,
@@ -362,13 +363,26 @@ impl Shared {
             .unwrap_or_default();
         std::fs::create_dir_all(&root).map_err(js_error)?;
         std::env::set_current_dir(&root).map_err(js_error)?;
-        pumpkin::reset_stop();
+        pumpkin_core::reset_stop();
         let settings = self.settings.clone().map_err(js_error)?;
         let (basic, advanced) = config::configuration(&settings);
         if !LOGGER.replace(true) {
-            pumpkin::init_logger(&advanced);
+            pumpkin_core::init_logger(&advanced);
         }
-        let server = PumpkinServer::new(basic, advanced, VanillaData::load()).await;
+        let telemetry = TelemetryConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        let server = PumpkinServer::new(
+            basic,
+            advanced,
+            telemetry,
+            VanillaData::load(),
+            Vec::new(),
+            false,
+        )
+        .await
+        .map_err(|error| js_error(error.to_string()))?;
         server.init_plugins().await;
         SERVER.with(|slot| *slot.borrow_mut() = Some(server.server.clone()));
         self.set_phase(Phase::Running);
@@ -410,7 +424,7 @@ impl Shared {
             // Stopping before the listener closes, so no connection is routed
             // to a server that will not accept it.
             shared.set_phase(Phase::Stopping);
-            pumpkin::stop_server();
+            pumpkin_core::stop_server();
         });
         // Returns after the final save once stopped.
         server.start().await;
@@ -442,7 +456,7 @@ async fn save_world(server: &Server) {
         while level.should_save.load(Ordering::Relaxed) {
             tokio::task::yield_now().await;
         }
-        level.chunk_saver.block_and_await_ongoing_tasks().await;
+        level.chunk_saver.flush_all().await;
     }
 }
 
@@ -461,18 +475,6 @@ fn server_status(server: &Server) -> Result<JsValue, JsValue> {
     let set = |key: &str, value: f64| js_sys::Reflect::set(&result, &key.into(), &value.into());
     set("players", server.get_all_players().len() as f64)?;
     let players = server.get_all_players();
-    set(
-        "loading_players",
-        players
-            .iter()
-            .filter(|player| {
-                player
-                    .client
-                    .java()
-                    .is_some_and(|client| client.is_spawning())
-            })
-            .count() as f64,
-    )?;
     set(
         "queued_incoming_packets",
         players

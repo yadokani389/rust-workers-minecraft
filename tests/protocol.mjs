@@ -1,6 +1,6 @@
-// Java 26.2 framing, including negotiated packet compression.
+// Java 26.3 framing, including negotiated packet compression.
 import { deflateSync, inflateSync } from "node:zlib";
-export const PROTOCOL = 776;
+export const PROTOCOL = 777;
 export const HOST = "127.0.0.1";
 export const PORT = Number(process.env.TEST_TCP_PORT ?? 25565);
 export const HTTP_PORT = Number(process.env.TEST_HTTP_PORT ?? 8787);
@@ -101,7 +101,7 @@ export function readBlockPosition(bytes) {
   };
 }
 
-/** Read one block from an uncompressed Java 26.2 overworld chunk. */
+/** Read one block from an uncompressed Java 26.3 overworld chunk. */
 export function chunkBlock(chunk, { x, y, z }) {
   if (y < -64 || y >= 320) throw new RangeError("Block outside the overworld");
   let offset = 8;

@@ -66,7 +66,7 @@ let worker = await startWorker();
 const clients = [];
 try {
   assert.equal((await request("/")).runtime_starts, 0);
-  assert.equal((await status({ fragmented: true })).version.protocol, 776);
+  assert.equal((await status({ fragmented: true })).version.protocol, 777);
   assert.equal((await status()).players.max, 2);
   assert.equal((await request("/")).runtime_starts, 0, "Status ping started Wasm");
   const a = await play("ProbeA");
